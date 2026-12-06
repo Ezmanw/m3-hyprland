@@ -263,6 +263,15 @@ hl.window_rule({
     no_focus = true,
 })
 
+-- Roblox Studio (Vinegar/Wine) is a real app, not a Wine helper window. Its class ends in .exe, so the
+-- rules above would make it unfocusable and every click would fall through to the window underneath.
+-- Rules apply in order, so this must stay after them.
+hl.window_rule({
+    name  = "roblox-studio-focusable",
+    match = { class = "^robloxstudiobeta\\.exe$" },
+    no_focus = false,
+})
+
 hl.window_rule({
     name  = "float-small-tools",
     match = { class = "^(emote|com\\.tomjwatson\\.Emote|org\\.pulseaudio\\.pavucontrol|pavucontrol|zenity|xdg-desktop-portal-gtk|io\\.github\\.m3hyprland\\.Snip|io\\.github\\.m3hyprland\\.Emoji)$" },
