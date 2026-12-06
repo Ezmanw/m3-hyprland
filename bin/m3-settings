@@ -29,7 +29,7 @@ DEFAULTS = {
     "monitors": {},
     "night_light": False, "night_temp": 4500,
     "lock_after": 600, "screen_off_after": 900,
-    "rounding": 20, "gaps": 8, "border": 2, "animations": True,
+    "rounding": 20, "gaps": 8, "border": 2, "animations": True, "float_windows": False,
     "bar_12h": True, "bar_show_date": True, "bar_show_seconds": False,
     "bar_launcher_icon": "", "bar_launcher_text": True,
     "bar_show_taskbar": True, "bar_show_minimize": False, "bar_show_minimized": True,
@@ -78,6 +78,11 @@ def lua_bool(v):
     return "true" if v else "false"
 
 
+# The bar only loads Material Symbols, which has no Tux / devicon Terminal / FA Star, so older
+# saved choices are mapped to glyphs that actually render (Tux falls back to the emoji font).
+LEGACY_LAUNCHER_ICONS = {"\uf17c": "\U0001F427", "\ue795": "\ueb8e", "\uf005": "\ue838"}
+
+
 def generate(s):
     """Write the files Hyprland and hypridle read."""
     os.makedirs(CFG + "/hypr", exist_ok=True)
@@ -102,6 +107,15 @@ def generate(s):
             "        touchpad = { natural_scroll = %s, tap_to_click = %s },"
             % (lua_bool(s["touchpad_natural"]), lua_bool(s["tap_to_click"])),
             "    },", "})"]
+    if s.get("float_windows"):
+        out += ["", "-- Floating mode: new windows open floating and centred (toggle in Settings > Appearance).",
+                "-- Apps keep their own maximize / fullscreen buttons working here.",
+                "hl.window_rule({ name = \"m3-float-everything\", match = { class = \".*\" },",
+                "                float = true, center = true })"]
+    else:
+        out += ["", "-- Tiling: ignore apps asking to maximize themselves (the layout decides).",
+                "hl.window_rule({ name = \"suppress-maximize-events\", match = { class = \".*\" },",
+                "                suppress_event = \"maximize\" })"]
     if s["night_light"]:
         out += ["", "hl.on(\"hyprland.start\", function()",
                 "    hl.exec_cmd(\"hyprsunset -t %d\")" % int(s["night_temp"]), "end)"]
@@ -166,6 +180,7 @@ def apply_waybar(s):
 
     # Update launcher format
     l_icon = s.get("bar_launcher_icon", "")
+    l_icon = LEGACY_LAUNCHER_ICONS.get(l_icon, l_icon)      # old Font Awesome picks -> glyphs that exist
     show_text = s.get("bar_launcher_text", True)
     if show_text:
         launcher_fmt = "<span font_family='Material Symbols Rounded' size='13pt' rise='-2pt'>%s</span>  Search" % l_icon
@@ -203,6 +218,9 @@ def apply_waybar(s):
 
     if "wlr/taskbar" in data and "icon-theme" in data["wlr/taskbar"]:
         del data["wlr/taskbar"]["icon-theme"]
+    if "wlr/taskbar" in data:   # clicking a taskbar icon minimizes the active window / raises the others
+        data["wlr/taskbar"]["on-click"] = "minimize-raise"
+        data["wlr/taskbar"]["tooltip-format"] = "{title}\nClick: minimize / restore"
 
     os.makedirs(os.path.dirname(cfg_file), exist_ok=True)
     with open(cfg_file + ".tmp", "w", encoding="utf-8") as f:
@@ -290,6 +308,7 @@ PAGES = [("appearance", "Appearance", "applications-graphics-symbolic"),
          ("about", "About", "help-about-symbolic")]
 
 APP_CSS = """
+.m3-iconfont { font-family: 'Material Symbols Rounded'; font-size: 22px; }
 .m3-sidebar { background: transparent; padding: 8px; }
 .m3-sidebar row { border-radius: 999px; min-height: 52px; margin: 2px 0; padding: 0 8px; }
 .m3-sidebar row:selected { background: @secondary_container; color: @on_secondary_container; }
@@ -307,6 +326,34 @@ def async_run(cmd, done, timeout=40):
         ok, out = run(*cmd, timeout=timeout)
         GLib.idle_add(lambda: (done(ok, out), False)[1])
     threading.Thread(target=work, daemon=True).start()
+
+
+def icon_combo(title, items, selected, on_change, subtitle=None):
+    """ComboRow whose entries show an icon glyph in the Material Symbols font next to a name."""
+    row = Adw.ComboRow(title=title, model=Gtk.StringList.new([name for _g, name in items]))
+    if subtitle:
+        row.set_subtitle(subtitle)
+    factory = Gtk.SignalListItemFactory()
+
+    def setup(_f, li):
+        box = Gtk.Box(spacing=14)
+        box.append(Gtk.Label(css_classes=["m3-iconfont"]))
+        box.append(Gtk.Label(xalign=0))
+        li.set_child(box)
+
+    def bind(_f, li):
+        box = li.get_child()
+        glyph = box.get_first_child()
+        glyph.set_label(items[li.get_position()][0])
+        glyph.get_next_sibling().set_label(items[li.get_position()][1])
+    factory.connect("setup", setup)
+    factory.connect("bind", bind)
+    row.set_factory(factory)
+    row.set_list_factory(factory)
+    if 0 <= selected < len(items):
+        row.set_selected(selected)
+    row.connect("notify::selected", lambda r, _p: on_change(r.get_selected()))
+    return row
 
 
 def combo(title, labels, selected, on_change, subtitle=None, search=False):
@@ -382,6 +429,9 @@ class Settings(Adw.Application):
         generate(self.s)
         if reload:
             reload_hyprland()
+            # chess login screen follows the desktop's screen layout
+            subprocess.Popen(["sh", "-c", "sleep 1; exec " + BIN + "m3-greeter-sync"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if idle:
             restart_hypridle()
 
@@ -628,6 +678,9 @@ class Settings(Adw.Application):
                 spin("Gap between windows", "gaps", 0, 32, "Space around tiled windows"),
                 spin("Border width", "border", 0, 6, "Outline of the focused window"),
                 switch("Animations", self.s["animations"], lambda on: self.set_value("animations", on)),
+                switch("Floating windows", self.s["float_windows"],
+                       lambda on: self.set_value("float_windows", on),
+                       subtitle="New windows open floating instead of tiled"),
             ]))
 
     # -- Display -----------------------------------------------------------
@@ -842,18 +895,20 @@ class Settings(Adw.Application):
 
         # Launcher icon
         launcher_icons = [
-            ("", "Search (default)"),
-            ("", "Apps grid"),
-            ("", "Sparkle"),
-            ("", "Linux Tux"),
-            ("", "Terminal"),
-            ("", "Star"),
+            ("\uef7a", "Search (default)"),
+            ("\ue5c3", "Apps grid"),
+            ("\ue3e7", "Sparkle"),
+            ("\U0001F427", "Linux Tux"),
+            ("\ueb8e", "Terminal"),
+            ("\ue838", "Star"),
+            ("\ueb9b", "Rocket"),
+            ("\uea0b", "Bolt"),
         ]
-        cur_icon = self.s.get("bar_launcher_icon", "")
+        cur_icon = self.s.get("bar_launcher_icon", "\uef7a")
+        cur_icon = LEGACY_LAUNCHER_ICONS.get(cur_icon, cur_icon)
         icon_chars = [x[0] for x in launcher_icons]
-        icon_labels = ["%s   %s" % (x[0], x[1]) for x in launcher_icons]
         sel_idx = icon_chars.index(cur_icon) if cur_icon in icon_chars else 0
-        r_icon = combo("Launcher icon", icon_labels, sel_idx,
+        r_icon = icon_combo("Launcher icon", launcher_icons, sel_idx,
                        lambda i: update_bar_setting("bar_launcher_icon", icon_chars[i]),
                        subtitle="Icon for the search / app menu button")
 

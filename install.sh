@@ -6,6 +6,9 @@
 #   ./install.sh --login-screen          also install the Material 3 login screen. This makes
 #                                        SDDM your display manager (replacing GDM, COSMIC's
 #                                        greeter, LightDM...) from the next boot.
+#   ./install.sh --chess-login[=FILE.deb]  login screen where you checkmate a bot to log in
+#                                        (mategreet, Material 3 look). Needs mategreet installed,
+#                                        or give its .deb. Replaces your display manager too.
 #   ./install.sh --remove-login-screen   go back to the display manager you had before
 #
 # Supported: Debian 13 (Hyprland from trixie-backports)
@@ -20,14 +23,19 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 BIN="$HOME/.local/bin"
 MATUGEN_VERSION=4.2.0
 ADW_GTK3_VERSION=6.5
-WANT_EMOTE=1
+WANT_EMOTE=0
 WANT_LOGIN=0
 REMOVE_LOGIN=0
+WANT_CHESS=0
+CHESS_DEB=""
 for a in "$@"; do
     case "$a" in
         --no-emote) WANT_EMOTE=0 ;;
+        --emote) WANT_EMOTE=1 ;;   # optional: the old Flatpak picker (Super+. now opens m3-emoji)
         --login-screen) WANT_LOGIN=1 ;;
         --remove-login-screen) REMOVE_LOGIN=1 ;;
+        --chess-login) WANT_CHESS=1 ;;
+        --chess-login=*) WANT_CHESS=1; CHESS_DEB="$(realpath "${a#--chess-login=}")" ;;
         -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
@@ -42,6 +50,10 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 if [ "$REMOVE_LOGIN" = 1 ]; then
     say "Removing the Material 3 login screen (sudo)"
+    if command -v mategreet-switch >/dev/null && mategreet-switch status 2>/dev/null | grep -q mategreet.service; then
+        sudo mategreet-switch off
+        exit 0
+    fi
     prev="$(cat "$DM_STATE/previous-display-manager" 2>/dev/null || true)"
     if [ -n "$prev" ] && systemctl cat "$prev" >/dev/null 2>&1; then
         sudo systemctl enable --force "$prev"
@@ -186,7 +198,8 @@ cp -a "$HERE/config/matugen/." "$CFG/matugen/"
 cp -a "$HERE/config/xdg-desktop-portal/." "$CFG/xdg-desktop-portal/"
 cp -a "$HERE/config/gtk/gtk.css" "$CFG/gtk-3.0/gtk.css"
 cp -a "$HERE/config/gtk/gtk.css" "$CFG/gtk-4.0/gtk.css"
-install -m755 "$HERE"/bin/* "$BIN/"
+for f in "$HERE"/bin/*; do [ -f "$f" ] && install -m755 "$f" "$BIN/"; done
+mkdir -p "$DATA/m3-emoji" && cp -a "$HERE"/share/m3-emoji/. "$DATA/m3-emoji/"
 
 [ "$KEEP_USER_LUA" = 1 ] && cp -a "$TMP/user.lua" "$CFG/hypr/user.lua"   # never overwrite personal tweaks
 
@@ -227,18 +240,29 @@ cat > "$DATA/applications/m3-settings.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Settings
-Comment=Appearance, display, network, Bluetooth, sound and more
+Comment=Balls, boxes, liquid, snow and drawable walls on your desktop
 Exec=$BIN/m3-settings
 Icon=preferences-system
 Categories=Settings;
 StartupWMClass=io.github.m3hyprland.Settings
+EOF
+cat > "$DATA/applications/m3-ball.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Desktop Toys
+Comment=Balls, boxes, liquid, snow and drawable walls on your desktop
+Exec=$BIN/m3-ball-gui
+Icon=media-record
+Categories=Game;Utility;
+Keywords=ball;toy;physics;softbody;
+StartupWMClass=io.github.m3hyprland.Ball
 EOF
 cat > "$DATA/applications/m3-screenshot.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Snipping Tool
 GenericName=Screenshot
-Comment=Capture and annotate screenshots (Print / Super+Shift+S)
+Comment=Balls, boxes, liquid, snow and drawable walls on your desktop
 Exec=$BIN/m3-screenshot ui
 Icon=applets-screenshooter
 Categories=Utility;Graphics;
@@ -249,6 +273,55 @@ EOF
 [ -d "$BACKUP" ] && echo "previous config saved in $BACKUP"
 
 # ------------------------------------------------------------ login screen --
+if [ "$WANT_LOGIN" = 1 ] && [ "$WANT_CHESS" = 1 ]; then
+    die "pick one login screen: --login-screen or --chess-login"
+fi
+if [ "$WANT_CHESS" = 1 ]; then
+    say "Installing the chess login screen - mategreet (sudo)"
+    if [ -n "$CHESS_DEB" ]; then
+        [ -f "$CHESS_DEB" ] || die "no such file: $CHESS_DEB"
+        # keep config files the user (or an earlier run) changed; we re-apply our settings below
+        $APT -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$CHESS_DEB"
+    elif ! command -v mategreet-switch >/dev/null; then
+        die "mategreet isn't installed. Build it (./build-deb.sh in the mategreet folder), then run: ./install.sh --chess-login=path/to/mategreet_*.deb"
+    fi
+    apt_each stockfish   # only needed for bots above 1319 Elo
+    MG=/etc/mategreet/config.toml
+    [ -f "$MG" ] || die "$MG is missing - reinstall mategreet"
+    # Material 3 look, the desktop's fonts, Hyprland as the default session
+    sudo mkdir -p /usr/local/share/fonts/m3
+    sudo cp "$DATA"/fonts/m3/*.ttf /usr/local/share/fonts/m3/ 2>/dev/null || warn "fonts missing - the login screen falls back to a default font"
+    sudo fc-cache -f /usr/local/share/fonts >/dev/null 2>&1 || true
+    sudo sed -i 's/^preset = .*/preset = "m3"/' "$MG"
+    sudo sed -i 's|^# *colors_file = .*|colors_file = "/etc/mategreet/m3-colors.toml"|' "$MG"
+    grep -q '^colors_file' "$MG" || sudo sed -i '/^preset = /a colors_file = "/etc/mategreet/m3-colors.toml"' "$MG"
+    grep -q '^default_session' "$MG" || sudo sed -i 's/^# *default_session = .*/default_session = "hyprland"/' "$MG"
+    # bot strength as a dropdown next to the power buttons
+    if grep -q '^elo_picker' "$MG"; then
+        sudo sed -i 's/^elo_picker = .*/elo_picker = "menu"/' "$MG"
+    else
+        sudo sed -i '/^elo_adjustable = /a elo_picker = "menu"' "$MG"
+    fi
+    # m3-theme keeps the board in the desktop's colours through this file
+    sudo touch /etc/mategreet/m3-colors.toml
+    sudo chown "$(id -un)" /etc/mategreet/m3-colors.toml
+    sudo chmod 644 /etc/mategreet/m3-colors.toml
+    # Run the greeter inside Hyprland (real refresh rates, this desktop's cursor), on the
+    # same screen layout as the desktop; m3-greeter-sync keeps monitors.lua up to date.
+    ENVF=/etc/mategreet/environment
+    if [ -f "$ENVF" ]; then
+        sudo sed -i -E '/^(MATEGREET_COMPOSITOR|XCURSOR_THEME|XCURSOR_SIZE|WLR_DRM_CONNECTORS)=/d' "$ENVF"
+        printf 'MATEGREET_COMPOSITOR=hyprland\nXCURSOR_THEME=Bibata-Modern-Classic\nXCURSOR_SIZE=24\n' | sudo tee -a "$ENVF" >/dev/null
+    else
+        warn "this mategreet is too old to run inside Hyprland - rebuild it (version 0.3.0 or later)"
+    fi
+    sudo touch /etc/mategreet/monitors.lua
+    sudo chown "$(id -un)" /etc/mategreet/monitors.lua
+    sudo chmod 644 /etc/mategreet/monitors.lua
+    "$BIN/m3-greeter-sync" || true
+    sudo mategreet-switch on
+fi
+
 if [ "$WANT_LOGIN" = 1 ]; then
     say "Installing the Material 3 login screen - SDDM (sudo)"
     # shellcheck disable=SC2086
@@ -289,7 +362,7 @@ cat <<EOF
 $(printf '\033[1;32mDone.\033[0m')  Log out and choose "Hyprland" on the login screen.
 
   Alt+Enter / tap Super   search apps        Alt+F4            close window
-  Ctrl+Shift+Esc          task manager       Super+.           emoji picker (Emote)
+  Ctrl+Shift+Esc          task manager       Super+.           emoji picker (m3-emoji)
   Super+E  files          Super+L  lock      Super+V           clipboard history
   Super+Shift+S           screenshot area    Super+I           settings
   Super+Up/Down           maximise/restore   Super+Ctrl+←/→    switch desktop

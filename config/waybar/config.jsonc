@@ -24,8 +24,8 @@
     "wlr/taskbar": {
         "format": "{icon}",
         "icon-size": 22,
-        "tooltip-format": "{title}",
-        "on-click": "activate",
+        "tooltip-format": "{title}\nClick: minimize / restore",
+        "on-click": "minimize-raise",
         "on-click-middle": "close"
     },
 

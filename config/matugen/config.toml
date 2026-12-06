@@ -53,3 +53,7 @@ output_path = '~/.config/qt6ct/colors/m3.conf'
 [templates.sddm]
 input_path = '~/.config/matugen/templates/sddm-theme.conf'
 output_path = '~/.local/state/m3/sddm-theme.conf'
+
+[templates.mategreet]
+input_path = '~/.config/matugen/templates/mategreet-colors.toml'
+output_path = '~/.local/state/m3/mategreet-colors.toml'

@@ -51,10 +51,14 @@ end
 -------------------
 ---- AUTOSTART ----
 -------------------
+-- Note: apps' own minimize buttons do nothing - Hyprland (0.55-0.57) has no "window.minimize"
+-- event to hook yet. Minimize with Super+M / Super+Down or the taskbar instead.
+
 hl.on("hyprland.start", function()
     hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE SSH_AUTH_SOCK")
     hl.exec_cmd("gnome-keyring-daemon --start --components=secrets,pkcs11,ssh")
     hl.exec_cmd(bin .. "m3-theme restore")
+    hl.exec_cmd("sh -c 'sleep 3; exec " .. bin .. "m3-greeter-sync'")   -- chess login uses this screen layout
     hl.exec_cmd("waybar")
     hl.exec_cmd("swaync")
     hl.exec_cmd("swayosd-server")
@@ -64,6 +68,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("wl-paste --type text --watch cliphist store")
     hl.exec_cmd("wl-paste --type image --watch cliphist store")
     hl.exec_cmd(bin .. "m3-minimize daemon")
+    hl.exec_cmd(bin .. "m3-clamp")   -- keeps floating windows from being lost above the bar / off screen
 end)
 
 -----------------------
@@ -101,6 +106,7 @@ hl.config({
     misc = {
         force_default_wallpaper = 0,
         disable_hyprland_logo   = true,
+        disable_splash_rendering = true, -- no random text on the bare background
         background_color        = c.surface,
         focus_on_activate       = false, -- Keep focus on active window; prevent background apps shifting view
     },
@@ -144,10 +150,10 @@ local launcher = "pkill -x fuzzel || fuzzel"
 hl.bind("ALT + F4",               hl.dsp.window.close())
 hl.bind("CTRL + SHIFT + Escape",  exec("gnome-system-monitor"))
 hl.bind("ALT + Return",           exec(launcher))
-hl.bind("SUPER + period",         exec("flatpak run com.tomjwatson.Emote"))
+hl.bind("SUPER + period",         exec(bin .. "m3-emoji"))   -- themed emoji picker (press again to close)
 
 -- Start menu / apps
-hl.bind("SUPER + Super_L",        exec(launcher), { release = true }) -- tap the Windows key
+hl.bind("SUPER + Super_L",        exec("pgrep -f 'm3-emo[j]i' >/dev/null || (" .. launcher .. ")"), { release = true }) -- tap the Windows key (not while the emoji picker is up)
 hl.bind("SUPER + R",              exec(launcher))
 hl.bind("SUPER + E",              exec("nautilus --new-window"))
 hl.bind("SUPER + L",              exec("hyprlock"))
@@ -158,6 +164,7 @@ hl.bind("CTRL + ALT + Delete",    exec(bin .. "m3-power"))
 
 -- Screenshots (COSMIC-style drag and done)
 hl.bind("SUPER + SHIFT + S",      exec(bin .. "m3-screenshot region"))
+hl.bind("SUPER + SHIFT + B",      exec(bin .. "m3-ball --bar"))   -- desktop toys toolbar (snip-style)
 hl.bind("Print",                  exec(bin .. "m3-screenshot region"))
 hl.bind("SUPER + Print",          exec(bin .. "m3-screenshot full"))
 
@@ -219,11 +226,8 @@ hl.bind("XF86AudioPrev",         exec("playerctl previous"),   { locked = true }
 --------------------------------
 ---- WINDOWS AND WORKSPACES ----
 --------------------------------
-hl.window_rule({
-    name  = "suppress-maximize-events",
-    match = { class = ".*" },
-    suppress_event = "maximize",
-})
+-- (The rule that ignores apps' own maximize requests lives in settings.lua and only exists in tiling mode,
+-- so floating windows keep working maximize / fullscreen buttons.)
 
 hl.window_rule({
     name  = "fix-xwayland-drags",
@@ -261,8 +265,17 @@ hl.window_rule({
 
 hl.window_rule({
     name  = "float-small-tools",
-    match = { class = "^(emote|com\\.tomjwatson\\.Emote|org\\.pulseaudio\\.pavucontrol|pavucontrol|zenity|xdg-desktop-portal-gtk|io\\.github\\.m3hyprland\\.Snip)$" },
+    match = { class = "^(emote|com\\.tomjwatson\\.Emote|org\\.pulseaudio\\.pavucontrol|pavucontrol|zenity|xdg-desktop-portal-gtk|io\\.github\\.m3hyprland\\.Snip|io\\.github\\.m3hyprland\\.Emoji)$" },
     float = true,
+    center = true,
+})
+
+-- The emoji picker keeps keyboard focus until it closes (focus-follows-mouse would otherwise steal it
+-- the moment the pointer moves, and the picker closes itself when it loses focus).
+hl.window_rule({
+    name  = "m3-emoji-keep-focus",
+    match = { class = "^io\\.github\\.m3hyprland\\.Emoji$" },
+    stay_focused = true,
 })
 
 -- M3 scrim behind the search bar

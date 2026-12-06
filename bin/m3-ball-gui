@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""m3-ball-gui - Material 3 control window for the m3-ball desktop physics toys."""
+import json, os, subprocess, sys
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+import socket
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BALL = os.path.join(HERE, "m3-ball")
+CFG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+SETTINGS = CFG + "/m3-ball.json"
+RUNDIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDFILE = f"{RUNDIR}/m3-ball.pid"
+SOCKET = f"{RUNDIR}/m3-ball.sock"
+
+
+def ball_send(cmd):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(2.0)
+    s.connect(SOCKET)
+    s.sendall((cmd + "\n").encode())
+    try:
+        return s.recv(4096).decode().strip()
+    finally:
+        s.close()
+TIMEOUTS = [(0, "Never"), (30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"), (900, "15 minutes")]
+DEFAULTS = {"size": 64, "gravity": True, "timeout": 0}
+
+CSS = """
+.hero { border-radius: 28px; background: @primary_container; color: @on_primary_container; padding: 24px; }
+.hero .title-1 { color: @on_primary_container; }
+.hero image { color: @on_primary_container; }
+button.pill { border-radius: 999px; min-height: 52px; padding: 0 28px; font-weight: 600; }
+button.pill.go { background: @primary; color: @on_primary; }
+.chip { border-radius: 999px; min-height: 40px; padding: 0 14px; background: @secondary_container; color: @on_secondary_container; }
+button.pill.halt { background: @secondary_container; color: @on_secondary_container; }
+"""
+
+
+def running():
+    try:
+        os.kill(int(open(PIDFILE).read()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def load():
+    try:
+        return {**DEFAULTS, **json.load(open(SETTINGS))}
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.m3hyprland.Ball")
+        self.s = load()
+        self.theme = Gtk.CssProvider()
+
+    def load_theme(self):
+        css = ""
+        for p in (CFG + "/waybar/colors.css", CFG + "/gtk-4.0/m3-colors.css"):
+            try:
+                css += open(p).read() + "\n"
+            except OSError:
+                pass
+        if "define-color primary_container" not in css:
+            css += ("@define-color primary @accent_bg_color; @define-color on_primary @accent_fg_color;"
+                    "@define-color primary_container alpha(@accent_bg_color, .3);"
+                    "@define-color on_primary_container @window_fg_color;"
+                    "@define-color secondary_container alpha(@accent_bg_color, .25);"
+                    "@define-color on_secondary_container @window_fg_color;")
+        self.theme.load_from_string(css + CSS)
+
+    def save(self):
+        try:
+            os.makedirs(CFG, exist_ok=True)
+            json.dump(self.s, open(SETTINGS, "w"))
+        except OSError:
+            pass
+
+    # ---- talking to the overlay
+    def send(self, cmd):
+        """Send a command, starting the overlay empty first if it isn't running."""
+        if running():
+            try:
+                return ball_send(cmd)
+            except OSError:
+                return ""
+        if cmd in ("snow off", "tool none", "gravity on", "gravity off", "clear", "walls clear", "explode", "bar off", "windows off", "speed normal", "wind off", "tilt down"):
+            return ""           # nothing to undo: don't start the overlay just for this
+        subprocess.Popen([sys.executable, BALL, "--empty", "--size", str(self.s["size"])]
+                         + (["--timeout", str(self.s["timeout"])] if self.s["timeout"] else []),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+        tries = {"n": 0}
+
+        def retry():
+            tries["n"] += 1
+            try:
+                ball_send(cmd)
+                self.refresh()
+                return False
+            except OSError:
+                return tries["n"] < 12
+        GLib.timeout_add(350, retry)
+        return ""
+
+    def do_activate(self):
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), self.theme, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.load_theme()
+
+        win = Adw.ApplicationWindow(application=self, title="Desktop toys", default_width=420, default_height=720)
+        self.win = win
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        page = Adw.Clamp(maximum_size=480, margin_top=12, margin_bottom=24, margin_start=16, margin_end=16)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.set_child(box)
+        scroll = Gtk.ScrolledWindow(child=page, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        view.set_content(scroll)
+        win.set_content(view)
+
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hero.add_css_class("hero")
+        hero.append(Gtk.Image(icon_name="media-record-symbolic", pixel_size=56))
+        hero.append(Gtk.Label(label="Desktop toys", css_classes=["title-1"]))
+        self.status = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        hero.append(self.status)
+        self.button = Gtk.Button(halign=Gtk.Align.CENTER, margin_top=8)
+        self.button.add_css_class("pill")
+        self.button.connect("clicked", self.toggle)
+        hero.append(self.button)
+        bar_btn = Gtk.Button(label="Show toolbar  (Super+Shift+B)", halign=Gtk.Align.CENTER, css_classes=["chip"])
+        bar_btn.connect("clicked", lambda *_: self.send("bar on"))
+        hero.append(bar_btn)
+        box.append(hero)
+
+        add = Adw.PreferencesGroup(
+            title="Tools",
+            description="Pick a tool, then drag a rectangle on your screen to choose the size (like a snipping tool). "
+                        "Hold to pour liquid. Esc, right-click, or the Cancel pill at the top of the screen puts a tool down.")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3,
+                           column_spacing=8, row_spacing=8, homogeneous=True)
+        self.tools = {}
+        self.syncing = False
+        for label, icon, name in (("Ball", "media-record-symbolic", "ball"),
+                                  ("Box", "view-grid-symbolic", "box"),
+                                  ("Shape", "starred-symbolic", "shape"),
+                                  ("Liquid", "weather-showers-symbolic", "liquid"),
+                                  ("Image…", "insert-image-symbolic", "image"),
+                                  ("Emoji", "face-smile-symbolic", "emoji"),
+                                  ("Draw walls", "document-edit-symbolic", "draw"),
+                                  ("Magnet", "edit-find-symbolic", "magnet"),
+                                  ("Planet", "weather-clear-night-symbolic", "planet"),
+                                  ("Pegs", "view-more-symbolic", "peg"),
+                                  ("Confetti", "emblem-favorite-symbolic", "confetti"),
+                                  ("Erase", "edit-delete-symbolic", "erase")):
+            b = Gtk.ToggleButton(css_classes=["chip"])
+            inner = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+            inner.append(Gtk.Image(icon_name=icon))
+            inner.append(Gtk.Label(label=label))
+            b.set_child(inner)
+            b.connect("toggled", self.on_tool_toggled, name)
+            self.tools[name] = b
+            flow.append(b)
+        add.add(flow)
+        box.append(add)
+
+        world = Adw.PreferencesGroup(title="World")
+        self.snow = Adw.SwitchRow(title="Snow", subtitle="Flakes fall and pile up for a bit")
+        self.snow.connect("notify::active", lambda r, _: (not self.syncing) and self.send("snow on" if r.get_active() else "snow off"))
+        world.add(self.snow)
+        self.sticky = Adw.SwitchRow(title="Keep tool armed",
+                                    subtitle="Off: a tool puts itself down after one placement. Esc or right-click always cancels.",
+                                    active=self.s.get("sticky", False))
+        self.sticky.connect("notify::active", lambda r, _: (self.set("sticky", r.get_active()),
+                                                            running() and self.send("sticky on" if r.get_active() else "sticky off")))
+        world.add(self.sticky)
+        self.wins = Adw.SwitchRow(title="Bounce off floating windows",
+                                  subtitle="Floating windows become solid. Tiled windows are ignored so nothing gets trapped.",
+                                  active=self.s.get("windows", False))
+        self.wins.connect("notify::active", lambda r, _: (self.set("windows", r.get_active()),
+                                                          running() and self.send("windows on" if r.get_active() else "windows off")))
+        world.add(self.wins)
+        def toggle_row(title, subtitle, cmd):
+            row = Adw.SwitchRow(title=title, subtitle=subtitle)
+            row.connect("notify::active", lambda r, _: (not self.syncing) and self.send(f"{cmd} on" if r.get_active() else f"{cmd} off"))
+            world.add(row)
+            return row
+
+        def choice_row(title, subtitle, labels, cmds):
+            row = Adw.ComboRow(title=title, subtitle=subtitle, model=Gtk.StringList.new(labels))
+            row.connect("notify::selected", lambda r, _: (not self.syncing) and self.send(cmds[r.get_selected()]))
+            world.add(row)
+            return row
+        self.speed = choice_row("Speed", "Slow motion or freeze everything", ["Normal", "Slow motion", "Paused"],
+                                ["speed normal", "speed slow", "speed pause"])
+        self.wind = choice_row("Wind", "Pushes snow, water, confetti and objects sideways", ["Calm", "Blowing right", "Blowing left"],
+                               ["wind off", "wind right", "wind left"])
+        self.tilt = choice_row("Gravity direction", "Which way is down", ["Down", "Left", "Up", "Right"],
+                               ["tilt down", "tilt left", "tilt up", "tilt right"])
+        self.grav = Adw.SwitchRow(title="Gravity", active=self.s["gravity"])
+        self.grav.connect("notify::active", lambda r, _: (self.set("gravity", r.get_active()),
+                                                          running() and self.send("gravity on" if r.get_active() else "gravity off")))
+        world.add(self.grav)
+        box.append(world)
+
+        acts = Gtk.Box(spacing=8, homogeneous=True)
+        for label, cmd in (("Explode", "explode"), ("Clear walls", "walls clear"), ("Clear all", "clear")):
+            b = Gtk.Button(label=label, css_classes=["chip"])
+            b.connect("clicked", lambda _b, c=cmd: running() and self.send(c))
+            acts.append(b)
+        box.append(acts)
+
+        opts = Adw.PreferencesGroup(title="Options")
+        size = Adw.SpinRow.new_with_range(30, 160, 5)
+        size.set_title("Ball size")
+        size.set_subtitle("Radius in pixels, for balls you add next")
+        size.set_value(self.s["size"])
+        size.connect("notify::value", lambda r, _: (self.set("size", int(r.get_value())),
+                                                    running() and self.send(f"size {int(r.get_value())}")))
+        opts.add(size)
+        tm = Adw.ComboRow(title="Auto-quit", model=Gtk.StringList.new([t[1] for t in TIMEOUTS]))
+        tm.set_selected(next((i for i, t in enumerate(TIMEOUTS) if t[0] == self.s["timeout"]), 0))
+        tm.connect("notify::selected", lambda r, _: self.set("timeout", TIMEOUTS[r.get_selected()][0]))
+        opts.add(tm)
+        box.append(opts)
+
+        box.append(Gtk.Label(label="Drag things to throw them. Right-click one to remove it. "
+                                   "Drop an image file here to turn it into a rigid body.",
+                             wrap=True, css_classes=["dim-label"]))
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self.on_drop)
+        win.add_controller(drop)
+
+        self.refresh()
+        GLib.timeout_add(700, lambda: (self.refresh(), True)[1])
+        win.present()
+
+    def on_tool_toggled(self, btn, name):
+        if self.syncing:
+            return
+        if btn.get_active():
+            self.syncing = True
+            for n, other in self.tools.items():
+                if n != name:
+                    other.set_active(False)
+            self.syncing = False
+            if name == "image":
+                if self.s.get("image"):
+                    self.send("tool image " + self.s["image"])
+                else:
+                    self.pick_image()
+            else:
+                if self.s.get("sticky"):
+                    self.send("sticky on")
+                self.send("tool " + name)
+        else:
+            self.send("tool none")
+
+    def arm_image(self, path):
+        self.set("image", path)
+        self.send("tool image " + path)
+        self.syncing = True
+        for n, b in self.tools.items():
+            b.set_active(n == "image")
+        self.syncing = False
+
+    def pick_image(self, *_):
+        dlg = Gtk.FileDialog(title="Pick an image")
+        flt = Gtk.FileFilter()
+        flt.set_name("Images")
+        flt.add_mime_type("image/png"); flt.add_mime_type("image/jpeg")
+        flt.add_mime_type("image/webp"); flt.add_mime_type("image/gif")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        dlg.set_filters(store)
+
+        def done(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return
+            if f and f.get_path():
+                self.arm_image(f.get_path())
+        dlg.open(self.win, None, done)
+
+    def on_drop(self, target, value, x, y):
+        for f in value.get_files():
+            if f.get_path():
+                self.arm_image(f.get_path())
+                break
+        return True
+
+    def set(self, k, v):
+        self.s[k] = v
+        self.save()
+
+    def refresh(self):
+        on = running()
+        tool = "none"
+        st = ""
+        if on:
+            try:
+                st = ball_send("status")
+                tool = st.split("tool=")[-1].split()[0] if "tool=" in st else "none"
+            except OSError:
+                pass
+        hint = {"ball": "Click or drag a rectangle anywhere to drop a ball.",
+                "box": "Drag a rectangle to drop a box that size.",
+                "shape": "Drag a rectangle to drop a shape that size.",
+                "liquid": "Hold the mouse anywhere to pour water.",
+                "image": "Drag a rectangle to drop your image that size.",
+                "draw": "Drag on the screen to draw walls. Right-click a wall to erase it.",
+                "emoji": "Drag a rectangle to drop the emoji you last copied (Super+.).",
+                "magnet": "Hold the mouse to pull everything toward it.",
+                "planet": "Click to place a planet. Things orbit it. Right-click to remove.",
+                "peg": "Click or drag to place pegs. Right-click to remove.",
+                "confetti": "Click or hold for confetti.",
+                "erase": "Click or drag over anything to delete just that."}.get(tool)
+        if hint:
+            hint += "  (Esc or right-click to cancel)"
+        self.status.set_text(hint or ("The toys are on your desktop." if on else "Not running. Press Start, or pick a tool."))
+        self.button.set_label("Stop" if on else "Start")
+        for c, want in (("go", not on), ("halt", on)):
+            (self.button.add_css_class if want else self.button.remove_css_class)(c)
+        self.syncing = True
+        for n, b in self.tools.items():
+            if b.get_active() != (n == tool):
+                b.set_active(n == tool)
+        if on:
+            try:
+                kv = dict(p.split("=", 1) for p in st.split() if "=" in p)
+                self.speed.set_selected({"1.0": 0, "0.3": 1, "0.0": 2}.get(kv.get("speed"), 0))
+                wv = float(kv.get("wind", "0"))
+                self.wind.set_selected(0 if wv == 0 else 1 if wv > 0 else 2)
+                self.tilt.set_selected({"down": 0, "left": 1, "up": 2, "right": 3}.get(kv.get("tilt", "down"), 0))
+            except (ValueError, KeyError):
+                pass
+        self.syncing = False
+        if not on and self.snow.get_active():
+            self.syncing = True
+            self.snow.set_active(False)
+            self.syncing = False
+
+    def toggle(self, *_):
+        if running():
+            subprocess.run([sys.executable, BALL, "--stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            cmd = [sys.executable, BALL, "--size", str(self.s["size"])]
+            if not self.s["gravity"]:
+                cmd.append("--zero-g")
+            if self.s["timeout"]:
+                cmd += ["--timeout", str(self.s["timeout"])]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        GLib.timeout_add(500, lambda: (self.refresh(), False)[1])
+
+
+if __name__ == "__main__":
+    App().run(None)

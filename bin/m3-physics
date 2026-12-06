@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""m3-physics - give your Hyprland windows rigid-body physics, for fun.
+
+Every window on the active workspace of your cursor's monitor becomes a
+floating box with gravity, bounce, friction and window-vs-window collisions.
+Grab a title bar (Super+drag / your normal move) and fling a window around.
+
+  m3-physics                 run (Ctrl-C to stop, windows go back to tiling)
+  m3-physics --gravity 3000  heavier gravity (px/s^2, default 2200)
+  m3-physics --bounce 0.6    bouncier (0..1, default 0.35)
+  m3-physics --zero-g        no gravity, windows drift and ricochet
+  kill -USR1 <pid>           explosion (random kick to every window)
+  kill -USR2 <pid>           flip gravity direction
+"""
+import argparse, json, math, os, random, signal, socket, sys, time
+
+SIG = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+SOCK = f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/%d' % os.getuid())}/hypr/{SIG}/.socket.sock"
+
+
+def ipc(cmd):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(SOCK)
+    s.sendall(cmd.encode())
+    out = b""
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        out += b
+    s.close()
+    return out.decode(errors="replace")
+
+
+def jget(what):
+    return json.loads(ipc(f"j/{what}"))
+
+
+def batch(cmds):
+    if cmds:
+        ipc("[[BATCH]]" + ";".join("/dispatch " + c for c in cmds))
+
+
+def lua_move(addr, x, y):
+    return f'hl.dsp.window.move({{ x = {x}, y = {y}, exact = true, window = "address:{addr}" }})'
+
+
+def lua_float(addr, on):
+    return f'hl.dsp.window.float({{ action = "{"enable" if on else "disable"}", window = "address:{addr}" }})'
+
+
+class Body:
+    def __init__(self, c):
+        self.addr = c["address"]
+        self.x, self.y = float(c["at"][0]), float(c["at"][1])
+        self.w, self.h = c["size"]
+        self.vx = self.vy = 0.0
+        self.set = (int(self.x), int(self.y))   # last position we commanded
+        self.prev_set = self.set
+        self.held = False
+        self.still = 0
+        self.was_floating = c["floating"]
+        self.hist = []  # (t, x, y) while held
+
+    @property
+    def mass(self):
+        return max(1.0, self.w * self.h / 1e5)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gravity", type=float, default=2200)
+    ap.add_argument("--bounce", type=float, default=0.35)
+    ap.add_argument("--friction", type=float, default=0.985, help="per-frame x drag on the floor")
+    ap.add_argument("--zero-g", action="store_true")
+    ap.add_argument("--fps", type=int, default=60)
+    a = ap.parse_args()
+
+    g = 0.0 if a.zero_g else a.gravity
+    flags = {"boom": False, "flip": False}
+    signal.signal(signal.SIGUSR1, lambda *_: flags.__setitem__("boom", True))
+    signal.signal(signal.SIGUSR2, lambda *_: flags.__setitem__("flip", True))
+    stop = []
+    for sg in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sg, lambda *_: stop.append(1))
+
+    cur = jget("cursorpos")
+    mons = jget("monitors")
+    mon = next((m for m in mons if m["x"] <= cur["x"] < m["x"] + m["width"]
+                and m["y"] <= cur["y"] < m["y"] + m["height"]), mons[0])
+    ws = mon["activeWorkspace"]["id"]
+    rs = mon["reserved"]  # left, top, right, bottom
+    L, T = mon["x"] + rs[0], mon["y"] + rs[1]
+    R, B = mon["x"] + mon["width"] - rs[2], mon["y"] + mon["height"] - rs[3]
+    print(f"physics on {mon['name']} workspace {ws}: bounds x[{L},{R}] y[{T},{B}]  pid {os.getpid()}", flush=True)
+
+    bodies = {}
+    dt = 1.0 / a.fps
+    nxt = time.monotonic()
+
+    try:
+        while not stop:
+            nxt += dt
+            now = time.monotonic()
+            clients = [c for c in jget("clients")
+                       if c["mapped"] and not c["hidden"] and c["workspace"]["id"] == ws
+                       and c["monitor"] == mon["id"] and not c["fullscreen"]]
+            live = {c["address"]: c for c in clients}
+            cmds = []
+
+            for ad in list(bodies):
+                if ad not in live:
+                    del bodies[ad]
+            for ad, c in live.items():
+                if ad not in bodies:
+                    bodies[ad] = Body(c)
+                    if not c["floating"]:
+                        cmds.append(lua_float(ad, True))
+                        # let Hyprland apply it; physics picks up next frame
+                        bodies[ad].new = 3
+                    bodies[ad].new = getattr(bodies[ad], "new", 0)
+
+            for ad, b in bodies.items():
+                c = live[ad]
+                b.w, b.h = c["size"]
+                ax, ay = c["at"]
+                if getattr(b, "new", 0) > 0:
+                    b.new -= 1
+                    b.x, b.y = float(ax), float(ay)
+                    b.set = b.prev_set = (ax, ay)
+                    continue
+                off = min(math.hypot(ax - p[0], ay - p[1]) for p in (b.set, b.prev_set))
+                if off > 6:      # someone else moved it: the user is holding it
+                    b.held = True
+                    b.x, b.y = float(ax), float(ay)
+                    b.hist.append((now, b.x, b.y))
+                    b.hist = [h for h in b.hist if now - h[0] < 0.12]
+                    b.vx = b.vy = 0.0
+                    b.still = 0
+                    b.set = b.prev_set = (ax, ay)
+                elif b.held:
+                    b.still += 1
+                    if b.still >= 4:   # released: throw it with the recent drag velocity
+                        b.held = False
+                        if len(b.hist) >= 2:
+                            t0, x0, y0 = b.hist[0]
+                            t1, x1, y1 = b.hist[-1]
+                            span = max(t1 - t0, 1e-3)
+                            b.vx, b.vy = (x1 - x0) / span, (y1 - y0) / span
+                            sp = math.hypot(b.vx, b.vy)
+                            if sp > 4000:
+                                b.vx *= 4000 / sp
+                                b.vy *= 4000 / sp
+                        b.hist = []
+
+            if flags["flip"]:
+                flags["flip"] = False
+                g = -g if g else a.gravity
+            if flags["boom"]:
+                flags["boom"] = False
+                for b in bodies.values():
+                    b.vx += random.uniform(-2500, 2500)
+                    b.vy += random.uniform(-3500, -500)
+
+            free = [b for b in bodies.values() if not b.held and getattr(b, "new", 0) == 0]
+
+            for b in free:
+                b.vy += g * dt
+                b.x += b.vx * dt
+                b.y += b.vy * dt
+
+            for _ in range(6):   # solver iterations: lets stacks settle
+                for b in free:
+                    if b.x < L:
+                        b.x, b.vx = L, abs(b.vx) * a.bounce
+                    if b.x + b.w > R:
+                        b.x, b.vx = R - b.w, -abs(b.vx) * a.bounce
+                    if b.y < T:
+                        b.y, b.vy = T, abs(b.vy) * a.bounce
+                    if b.y + b.h > B:
+                        b.y = B - b.h
+                        b.vy = -abs(b.vy) * a.bounce
+                        b.vx *= a.friction
+                everyone = list(bodies.values())
+                for i, p in enumerate(everyone):
+                    for q in everyone[i + 1:]:
+                        if getattr(p, "new", 0) or getattr(q, "new", 0):
+                            continue
+                        ox = min(p.x + p.w, q.x + q.w) - max(p.x, q.x)
+                        oy = min(p.y + p.h, q.y + q.h) - max(p.y, q.y)
+                        if ox <= 0 or oy <= 0:
+                            continue
+                        # held windows act as immovable (infinite mass) bodies
+                        wp = 0.0 if p.held else 1.0 / p.mass
+                        wq = 0.0 if q.held else 1.0 / q.mass
+                        if wp + wq == 0:
+                            continue
+                        if ox < oy:
+                            s = 1 if (p.x + p.w / 2) < (q.x + q.w / 2) else -1
+                            p.x -= s * ox * wp / (wp + wq)
+                            q.x += s * ox * wq / (wp + wq)
+                            rv = (q.vx - p.vx) * s
+                            if rv < 0:
+                                j = -(1 + a.bounce) * rv / (wp + wq)
+                                p.vx -= s * j * wp
+                                q.vx += s * j * wq
+                        else:
+                            s = 1 if (p.y + p.h / 2) < (q.y + q.h / 2) else -1
+                            p.y -= s * oy * wp / (wp + wq)
+                            q.y += s * oy * wq / (wp + wq)
+                            rv = (q.vy - p.vy) * s
+                            if rv < 0:
+                                j = -(1 + a.bounce) * rv / (wp + wq)
+                                p.vy -= s * j * wp
+                                q.vy += s * j * wq
+                            # sliding friction between stacked windows
+                            p.vx *= 0.99
+                            q.vx *= 0.99
+
+            for b in free:
+                if abs(b.vx) < 8:
+                    b.vx = 0.0
+                if abs(b.vy) < 25 and b.y + b.h >= B - 1:
+                    b.vy = 0.0
+                nx, ny = int(round(b.x)), int(round(b.y))
+                if (nx, ny) != b.set:
+                    cmds.append(lua_move(b.addr, nx, ny))
+                    b.prev_set, b.set = b.set, (nx, ny)
+
+            batch(cmds)
+            delay = nxt - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                nxt = time.monotonic()
+    finally:
+        # hand windows back to the tiler
+        batch([lua_float(ad, False) for ad, b in bodies.items() if not b.was_floating])
+        print("physics stopped, windows re-tiled", flush=True)
+
+
+if __name__ == "__main__":
+    main()

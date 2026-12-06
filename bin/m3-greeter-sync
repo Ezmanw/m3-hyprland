@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""m3-greeter-sync - give the chess login screen (mategreet) this desktop's setup.
+
+Writes /etc/mategreet/monitors.lua (the installer makes it yours) from the running Hyprland and
+Settings: same screens, refresh rates and positions (leftmost screen is the main one), the theme's
+background colour on every screen, and the same keyboard layout and mouse settings.
+Run automatically when Hyprland starts, when Settings changes something and by m3-theme."""
+import json, os, re, subprocess, sys
+
+OUT = "/etc/mategreet/monitors.lua"
+HOME = os.path.expanduser("~")
+CFG = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
+STATE = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
+if not os.access(OUT, os.W_OK):
+    sys.exit(0)  # chess login not installed through install.sh --chess-login
+
+
+def q(v):
+    return '"' + str(v).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+try:
+    mons = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                                     text=True, timeout=5).stdout)
+except (OSError, ValueError, subprocess.TimeoutExpired):
+    sys.exit(1)
+mons = [m for m in mons if not m.get("disabled")]
+if not mons:
+    sys.exit(1)
+
+lines = ["-- Written by m3-greeter-sync from the desktop's setup - do not edit."]
+for m in sorted(mons, key=lambda m: m["x"]):
+    lines.append('hl.monitor({ output = %s, mode = "%dx%d@%.2f", position = "%dx%d", scale = %s, transform = %d })'
+                 % (q(m["name"]), m["width"], m["height"], m["refreshRate"], m["x"], m["y"],
+                    m["scale"], m.get("transform", 0)))
+
+# theme background on every screen (not just behind the greeter)
+try:
+    bg = re.search(r'^background\s*=\s*"#([0-9a-fA-F]{6})"', open(STATE + "/m3/mategreet-colors.toml").read(), re.M)
+except OSError:
+    bg = None
+if bg:
+    lines.append('hl.config({ misc = { background_color = "rgb(%s)" } })' % bg.group(1))
+
+# keyboard and mouse as in Settings
+try:
+    s = json.load(open(CFG + "/m3-settings.json"))
+except (OSError, ValueError):
+    s = {}
+inp = ["accel_profile = %s" % q("adaptive" if s.get("mouse_accel") else "flat")]
+if s.get("kb_layout"):
+    inp.append("kb_layout = %s" % q(s["kb_layout"]))
+if s.get("kb_variant"):
+    inp.append("kb_variant = %s" % q(s["kb_variant"]))
+if "mouse_sensitivity" in s:
+    inp.append("sensitivity = %.2f" % float(s["mouse_sensitivity"]))
+for key, opt in (("mouse_natural", "natural_scroll"), ("left_handed", "left_handed")):
+    if key in s:
+        inp.append("%s = %s" % (opt, "true" if s[key] else "false"))
+if "touchpad_natural" in s or "tap_to_click" in s:
+    inp.append("touchpad = { natural_scroll = %s, tap_to_click = %s }"
+               % ("true" if s.get("touchpad_natural", True) else "false",
+                  "true" if s.get("tap_to_click", True) else "false"))
+lines.append("hl.config({ input = { %s } })" % ", ".join(inp))
+
+# main screen = leftmost; the next one along shows the chess stats
+order = sorted(mons, key=lambda m: (m["x"], m["y"]))
+main = order[0]["name"]
+side = order[1]["name"] if len(order) > 1 else None
+lines.append("return %s%s" % (q(main), ", " + q(side) if side else ""))
+new = "\n".join(lines) + "\n"
+try:
+    old = open(OUT).read()
+except OSError:
+    old = ""
+if new != old:
+    with open(OUT, "w") as f:
+        f.write(new)

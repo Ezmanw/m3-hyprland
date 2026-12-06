@@ -51,7 +51,11 @@ wallpaper_file() {
 
 set_wallpaper() {
     in_session || return 0
-    pkill -x swaybg 2>/dev/null
+    # only this session's wallpaper (another Hyprland session may be running on another VT)
+    local pid
+    for pid in $(pgrep -x -u "$(id -u)" swaybg); do
+        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" && kill "$pid"
+    done
     setsid -f swaybg -m fill -i "$(wallpaper_file)" >/dev/null 2>&1
 }
 
@@ -112,6 +116,9 @@ apply() {
     # login screen (only there if install.sh --login-screen was used)
     local sddm=/usr/share/sddm/themes/m3/theme.conf.user
     [ -w "$sddm" ] && [ -f "$STATE_DIR/sddm-theme.conf" ] && cat "$STATE_DIR/sddm-theme.conf" > "$sddm"
+    # chess login screen (install.sh --chess-login)
+    local mg=/etc/mategreet/m3-colors.toml
+    [ -w "$mg" ] && [ -f "$STATE_DIR/mategreet-colors.toml" ] && cat "$STATE_DIR/mategreet-colors.toml" > "$mg"
     if in_session; then
         set_wallpaper
         hyprctl reload >/dev/null 2>&1

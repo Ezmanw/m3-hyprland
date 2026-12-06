@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""m3-emoji - a small Material 3 emoji picker (Super+. in the m3 config).
+
+Type to search, click or press Enter to copy the emoji, and the picker closes. Right-click an
+emoji for skin-tone variants. The pin button keeps it open so you can copy several in a row.
+Follows the desktop colours (matugen palette). Emoji names/keywords: OpenMoji, CC BY-SA 4.0.
+"""
+import json, os, subprocess, sys, time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CFG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+STATE = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")) + "/m3-emoji"
+DATA_CANDIDATES = [os.path.expanduser("~/.local/share/m3-emoji/emojis.json"),
+                   os.path.join(HERE, "..", "share", "m3-emoji", "emojis.json")]
+
+CATEGORIES = [("recent", "\U0001F551", "Recent"), ("smileys", "\U0001F600", "Smileys & people"),
+              ("animals", "\U0001F43B", "Animals & nature"), ("food", "\U0001F354", "Food & drink"),
+              ("travel", "✈️", "Travel & places"), ("activities", "⚽", "Activities"),
+              ("objects", "\U0001F4A1", "Objects"), ("symbols", "\U0001F523", "Symbols"),
+              ("flags", "\U0001F6A9", "Flags")]
+
+CSS = """
+.emoji-cell { font-size: 26px; padding: 4px; border-radius: 12px; min-width: 40px; min-height: 40px; }
+gridview > child { border-radius: 12px; padding: 0; }
+gridview > child:hover { background: alpha(@on_surface, 0.08); }
+gridview > child:selected { background: @primary_container; color: @on_primary_container; }
+.cat { border-radius: 999px; min-width: 34px; min-height: 34px; padding: 0; font-size: 17px; background: transparent; }
+.cat:checked { background: @secondary_container; color: @on_secondary_container; }
+.m3-title { font-weight: 600; }
+.m3-hint { color: alpha(@window_fg_color, 0.7); font-size: 13px; }
+searchentry { border-radius: 999px; }
+"""
+
+
+def font_ranges():
+    """Code point ranges your colour-emoji font can draw (None if unknown: then nothing is hidden)."""
+    try:
+        out = subprocess.run(["fc-list", "Noto Color Emoji", "-f", "%{charset}\n"], capture_output=True,
+                             text=True, timeout=5).stdout.split()
+        ranges = []
+        for r in out:
+            a, _, b = r.partition("-")
+            lo = int(a, 16)
+            ranges.append((lo, int(b, 16) if b else lo))
+        return ranges or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def drawable(char, ranges):
+    if ranges is None:
+        return True
+    for ch in char:
+        cp = ord(ch)
+        if cp in (0x200D, 0xFE0F, 0x20E3):
+            continue
+        if not any(lo <= cp <= hi for lo, hi in ranges):
+            return False
+    return True
+
+
+def load_emojis():
+    for p in DATA_CANDIDATES:
+        try:
+            with open(p, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        ranges = font_ranges()           # hide emoji newer than the installed font (they'd show as boxes)
+        return [dict(c=e[0], name=e[1], group=e[2], tags=e[3],
+                     alts=[a for a in e[4] if drawable(a, ranges)])
+                for e in data if drawable(e[0], ranges)]
+    return []
+
+
+def is_dark():
+    try:
+        for line in open(CFG + "/m3-theme.conf"):
+            if line.startswith("MODE="):
+                return line.strip().split("=", 1)[1].strip("'\"") != "light"
+    except OSError:
+        pass
+    return True
+
+
+LOG = os.path.expanduser("~/.cache/m3-emoji.log")
+T0 = time.monotonic()
+
+
+def log(msg):
+    """Tiny event log (~/.cache/m3-emoji.log) so odd open/close behaviour can be diagnosed."""
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write("%s +%.2fs pid=%d %s\n" % (time.strftime("%H:%M:%S"), time.monotonic() - T0, os.getpid(), msg))
+        if os.path.getsize(LOG) > 60000:
+            os.replace(LOG, LOG + ".old")
+    except OSError:
+        pass
+
+
+class Picker(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.m3hyprland.Emoji")
+        self.emojis = load_emojis()
+        self.by_char = {e["c"]: e for e in self.emojis}
+        self.win = None
+        self.quit_timer = 0
+        self.theme = Gtk.CssProvider()
+        self.pinned = False
+        self.group = "smileys"
+        self.recent = self.load_recent()
+        self.shown_at = 0.0
+        self.was_active = False
+
+    # ---------------------------------------------------------------- data --
+    def load_recent(self):
+        try:
+            return [c for c in json.load(open(STATE + "/recent.json")) if isinstance(c, str)][:40]
+        except (OSError, ValueError):
+            return []
+
+    def save_recent(self):
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            json.dump(self.recent[:40], open(STATE + "/recent.json", "w"))
+        except OSError:
+            pass
+
+    def load_theme(self):
+        css = ""
+        for p in (CFG + "/waybar/colors.css", CFG + "/gtk-4.0/m3-colors.css"):
+            try:
+                css += open(p).read() + "\n"
+            except OSError:
+                pass
+        if "define-color secondary_container" not in css:
+            css += ("@define-color secondary_container alpha(@accent_bg_color, .25);"
+                    "@define-color on_secondary_container @window_fg_color;"
+                    "@define-color primary_container alpha(@accent_bg_color, .3);"
+                    "@define-color on_primary_container @window_fg_color;"
+                    "@define-color on_surface @window_fg_color;")
+        self.theme.load_from_string(css + CSS)
+
+    # ----------------------------------------------------------------- app --
+    def do_activate(self):
+        log("activate (visible=%s)" % (self.win is not None and self.win.get_visible()))
+        if self.quit_timer:
+            GLib.source_remove(self.quit_timer)
+            self.quit_timer = 0
+        if self.win is not None and self.win.get_visible():
+            self.close_picker("shortcut pressed again")      # pressing the shortcut again puts it away
+            return
+        if self.win is None:
+            self.build()
+        self.search.set_text("")
+        self.set_group("recent" if self.recent else "smileys")
+        self.shown_at = time.monotonic()
+        self.was_active = False
+        self.win.present()
+        self.search.grab_focus()
+
+    def build(self):
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), self.theme, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.load_theme()
+        Adw.StyleManager.get_default().set_color_scheme(
+            Adw.ColorScheme.FORCE_DARK if is_dark() else Adw.ColorScheme.FORCE_LIGHT)
+
+        win = Adw.ApplicationWindow(application=self, title="Emoji", default_width=440, default_height=520,
+                                    resizable=True)
+        self.win = win
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.search = Gtk.SearchEntry(placeholder_text="Search emoji", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.refresh())
+        self.search.connect("activate", self.on_search_activate)
+        header.set_title_widget(Adw.Clamp(child=self.search, maximum_size=300, tightening_threshold=240))
+        self.pin = Gtk.ToggleButton(icon_name="view-pin-symbolic", tooltip_text="Keep open after copying")
+        self.pin.connect("toggled", lambda b: setattr(self, "pinned", b.get_active()))
+        header.pack_end(self.pin)
+        view.add_top_bar(header)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        cats = Gtk.Box(spacing=2, halign=Gtk.Align.CENTER, margin_top=4, margin_bottom=4)
+        self.cat_buttons = {}
+        for key, glyph, tip in CATEGORIES:
+            b = Gtk.ToggleButton(label=glyph, tooltip_text=tip, css_classes=["cat"])
+            b.connect("toggled", self.on_cat_toggled, key)
+            cats.append(b)
+            self.cat_buttons[key] = b
+        box.append(cats)
+
+        self.model = Gtk.StringList()
+        self.selection = Gtk.SingleSelection(model=self.model, autoselect=True)
+        self.selection.connect("notify::selected", lambda *_: self.update_hint())
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup)
+        factory.connect("bind", self.on_bind)
+        self.grid = Gtk.GridView(model=self.selection, factory=factory, min_columns=7, max_columns=12,
+                                 single_click_activate=True)
+        self.grid.connect("activate", lambda g, pos: self.copy_at(pos))
+        scroll = Gtk.ScrolledWindow(child=self.grid, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    margin_start=8, margin_end=8)
+        box.append(scroll)
+        self.hint = Gtk.Label(xalign=0, css_classes=["m3-hint"], margin_start=14, margin_end=14,
+                              margin_top=6, margin_bottom=8, ellipsize=3)
+        box.append(self.hint)
+        view.set_content(box)
+        win.set_content(view)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+        win.connect("notify::is-active", self.on_active)
+        win.connect("close-request", lambda w: (self.close_picker("close-request"), True)[1])
+
+    # ------------------------------------------------------------ grid cells --
+    def on_setup(self, _f, item):
+        lbl = Gtk.Label(css_classes=["emoji-cell"])
+        click = Gtk.GestureClick(button=3)
+        click.connect("pressed", self.on_right_click, item)
+        lbl.add_controller(click)
+        item.set_child(lbl)
+
+    def on_bind(self, _f, item):
+        item.get_child().set_label(item.get_item().get_string())
+
+    def on_right_click(self, gesture, _n, x, y, item):
+        char = item.get_item().get_string()
+        alts = self.by_char.get(char, {}).get("alts") or []
+        if not alts:
+            return
+        pop = Gtk.Popover(autohide=True)
+        pop.set_parent(item.get_child())
+        row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6, margin_top=6,
+                          margin_bottom=6, margin_start=6, margin_end=6)
+        for ch in [char] + alts:
+            b = Gtk.Button(label=ch, css_classes=["flat", "emoji-cell"])
+            b.connect("clicked", lambda _b, c=ch: (pop.popdown(), self.copy_char(c)))
+            row.append(b)
+        pop.set_child(row)
+        pop.popup()
+
+    # -------------------------------------------------------------- filtering --
+    def on_cat_toggled(self, btn, key):
+        if getattr(self, "_syncing", False) or not btn.get_active():
+            return
+        self.search.set_text("")
+        self.set_group(key)
+
+    def set_group(self, key):
+        self.group = key
+        self._syncing = True
+        for k, b in self.cat_buttons.items():
+            b.set_active(k == key)
+        self._syncing = False
+        self.refresh()
+
+    def results(self):
+        q = self.search.get_text().strip().lower()
+        if q:
+            words = q.split()
+            scored = []
+            for e in self.emojis:
+                hay = (e["name"] + " " + e["tags"]).lower()
+                if all(w in hay for w in words):
+                    name = e["name"].lower()
+                    score = 0 if name == q else 1 if name.startswith(words[0]) else 2 if words[0] in name.split() else 3
+                    scored.append((score, e["c"]))
+            scored.sort(key=lambda t: t[0])
+            return [c for _s, c in scored][:400]
+        if self.group == "recent":
+            return [c for c in self.recent if c in self.by_char]
+        return [e["c"] for e in self.emojis if e["group"] == self.group]
+
+    def refresh(self):
+        items = self.results()
+        self.model.splice(0, self.model.get_n_items(), items)
+        if self.search.get_text().strip():
+            for b in self.cat_buttons.values():
+                b.set_active(False)
+        if items:
+            self.selection.set_selected(0)
+        self.update_hint(empty=not items)
+
+    def update_hint(self, empty=False):
+        pos = self.selection.get_selected()
+        if empty or pos == Gtk.INVALID_LIST_POSITION or pos >= self.model.get_n_items():
+            self.hint.set_text("No emoji found" if empty else "")
+            return
+        e = self.by_char.get(self.model.get_string(pos))
+        self.hint.set_text(e["name"].capitalize() if e else "")
+
+    # --------------------------------------------------------------- actions --
+    def on_search_activate(self, *_):
+        pos = self.selection.get_selected()
+        if pos != Gtk.INVALID_LIST_POSITION:
+            self.copy_at(pos)
+
+    def copy_at(self, pos):
+        if 0 <= pos < self.model.get_n_items():
+            self.copy_char(self.model.get_string(pos))
+
+    def copy_char(self, char):
+        try:
+            subprocess.Popen(["wl-copy", char], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            Gdk.Display.get_default().get_clipboard().set(char)
+        self.recent = [char] + [c for c in self.recent if c != char]
+        self.save_recent()
+        if not self.pinned:
+            self.close_picker("copied")
+        else:
+            self.hint.set_text(f"Copied {char}")
+
+    def on_key(self, _c, keyval, _code, state):
+        if keyval == Gdk.KEY_Escape:
+            self.close_picker("Esc")
+            return True
+        if keyval in (Gdk.KEY_Down, Gdk.KEY_Up) and self.search.has_focus():
+            self.grid.grab_focus()
+        return False
+
+    def on_active(self, win, _p):
+        log("is-active=%s (since shown: %.2fs)" % (win.is_active(), time.monotonic() - self.shown_at))
+        if win.is_active():
+            self.was_active = True
+        elif self.was_active and not self.pinned and time.monotonic() - self.shown_at > 0.4:
+            self.close_picker("lost focus")                  # clicked away
+
+    def close_picker(self, why="?"):
+        log("close (%s)" % why)
+        if self.win is not None:
+            self.win.set_visible(False)
+        # linger briefly: while this process exists the Super-tap launcher bind stays suppressed, so
+        # releasing the Super key after picking an emoji doesn't pop the app launcher
+        if not self.quit_timer:
+            self.quit_timer = GLib.timeout_add(1500, self.quit)
+
+
+if __name__ == "__main__":
+    app = Picker()
+    sys.exit(app.run(sys.argv[:1]))

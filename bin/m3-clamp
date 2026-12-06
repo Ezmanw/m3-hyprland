@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""m3-clamp - keep floating windows reachable.
+
+Hyprland lets a floating window be dragged anywhere, including under the top bar (where you cannot grab
+its title bar again) or almost completely off the screen. This watches floating windows and nudges one
+back whenever it leaves the usable area: never above the bar, and always at least a corner on screen.
+Started from hyprland.lua; safe to run more than once (a lock keeps a single copy).
+"""
+import fcntl, json, os, socket, sys, time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+SOCK = f"{RUN}/hypr/{os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', '')}/.socket.sock"
+KEEP_X, KEEP_Y = 100, 60          # px of a window that must stay on screen sideways / vertically
+
+
+def ipc(cmd):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(1.0)
+    s.connect(SOCK)
+    s.sendall(cmd.encode())
+    out = b""
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        out += b
+    s.close()
+    return out.decode(errors="replace")
+
+
+def main():
+    lock = open(f"{RUN}/m3-clamp.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                              # already running
+    mons, last_mons = {}, 0.0
+    while True:
+        try:
+            if time.time() - last_mons > 2.0:
+                mons = {m["id"]: m for m in json.loads(ipc("j/monitors")) if not m.get("disabled")}
+                last_mons = time.time()
+            areas = []                                                # usable area of every monitor
+            for m in mons.values():
+                sc = m.get("scale") or 1
+                rs = m["reserved"]                                      # left, top, right, bottom (the bar lives here)
+                areas.append((m["x"] + rs[0], m["y"] + rs[1], m["x"] + m["width"] / sc - rs[2],
+                              m["y"] + m["height"] / sc - rs[3]))
+            if not areas:
+                time.sleep(0.5)
+                continue
+            all_left, all_right = min(a[0] for a in areas), max(a[2] for a in areas)
+            for c in json.loads(ipc("j/clients")):
+                if (not c["floating"] or not c["mapped"] or c["hidden"] or c["fullscreen"]
+                        or c["workspace"]["name"].startswith("special")):
+                    continue
+                x, y = c["at"]
+                w, h = c["size"]
+                cx, cy = x + w / 2, y + h / 2
+
+                def gap(a):                                             # distance from the window centre to a monitor
+                    return (max(a[0] - cx, 0, cx - a[2]) ** 2 + max(a[1] - cy, 0, cy - a[3]) ** 2)
+                left, top, right, bottom = min(areas, key=gap)          # the monitor it is on (or nearest to)
+                nx = min(max(x, all_left - w + KEEP_X), all_right - KEEP_X)
+                ny = min(max(y, top), bottom - KEEP_Y)
+                if (nx, ny) != (x, y):
+                    ipc('/dispatch hl.dsp.window.move({ x = %d, y = %d, exact = true, window = "address:%s" })'
+                        % (nx, ny, c["address"]))
+        except Exception:
+            time.sleep(1.0)
+        time.sleep(0.1)
+
+
+if __name__ == "__main__":
+    main()

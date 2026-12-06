@@ -47,7 +47,10 @@ def main():
     q = QMP()
     op = sys.argv[1]
     if op == 'shot':
-        q.cmd('screendump', filename=os.path.abspath(sys.argv[2]), format='png')
+        args = dict(filename=os.path.abspath(sys.argv[2]), format='png')
+        if len(sys.argv) > 3:  # second screen: qmp.py shot out.png 1
+            args.update(device='vga0', head=int(sys.argv[3]))
+        q.cmd('screendump', **args)
     elif op == 'move':
         q.move(float(sys.argv[2]), float(sys.argv[3]))
     elif op == 'click':

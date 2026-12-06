@@ -83,7 +83,24 @@ def get_minimized_clients():
     return [c for c in clients if c.get("workspace", {}).get("name") == "special:minimized"]
 
 
+EXCLUDE_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "m3-minimize.exclude"
+
+
+def is_excluded(cls):
+    """Apps listed (one regex per line) in ~/.config/m3-minimize.exclude never get minimized."""
+    import re
+    try:
+        for line in EXCLUDE_FILE.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and re.search(line, cls or "", re.I):
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def minimize_window(addr=None):
+    cls_ = ""
     if not addr:
         act = get_active_window()
         if not act or not act.get("address"):
@@ -91,6 +108,7 @@ def minimize_window(addr=None):
         addr = act["address"]
         orig_ws = act.get("workspace", {}).get("id", 1)
         title = act.get("title", "")
+        cls_ = act.get("class", "")
     else:
         # find client info
         clients = get_all_clients()
@@ -100,7 +118,11 @@ def minimize_window(addr=None):
             if c.get("address") == addr:
                 orig_ws = c.get("workspace", {}).get("id", 1)
                 title = c.get("title", "")
+                cls_ = c.get("class", "")
                 break
+
+    if is_excluded(cls_):
+        return
 
     # Dispatch move to special:minimized
     lua = f"hl.dispatch(hl.dsp.window.move({{ workspace = 'special:minimized', follow = false, window = 'address:{addr}' }}))"
